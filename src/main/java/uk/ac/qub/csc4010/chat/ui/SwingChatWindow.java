@@ -1,5 +1,6 @@
 package uk.ac.qub.csc4010.chat.ui;
 
+import uk.ac.qub.csc4010.chat.discovery.DiscoveredNetwork;
 import uk.ac.qub.csc4010.chat.model.ChatItem;
 import uk.ac.qub.csc4010.chat.model.IndexedChatItem;
 import uk.ac.qub.csc4010.chat.model.ItemType;
@@ -8,6 +9,7 @@ import uk.ac.qub.csc4010.chat.model.Priority;
 import uk.ac.qub.csc4010.chat.model.UserStatus;
 import uk.ac.qub.csc4010.chat.node.ChatNode;
 import uk.ac.qub.csc4010.chat.node.NodeListener;
+import uk.ac.qub.csc4010.chat.protocol.PeerEndpoint;
 
 import javax.swing.BorderFactory;
 import javax.swing.BoxLayout;
@@ -69,6 +71,10 @@ public final class SwingChatWindow extends JFrame implements NodeListener {
     private final JTextField searchField = new JTextField(14);
     private final JTextArea itemDetailArea = new JTextArea(5, 40);
 
+    private final DiscoveredNetworksTableModel networksTableModel = new DiscoveredNetworksTableModel();
+    private final JTable networksTable = new JTable(networksTableModel);
+    private final JTextField networkNameField = new JTextField(10);
+
     private final DefaultListModel<String> peerListModel = new DefaultListModel<>();
     private final JList<String> peerJList = new JList<>(peerListModel);
     private final JLabel peersHeaderLabel = new JLabel("Active Peers (0)");
@@ -110,6 +116,7 @@ public final class SwingChatWindow extends JFrame implements NodeListener {
         refreshHeader();
         refreshViews(node.indexedItems());
         refreshPeers(node.activePeers());
+        refreshDiscoveredNetworks(node.discoveredNetworks());
 
         setDefaultCloseOperation(WindowConstants.DISPOSE_ON_CLOSE);
         addWindowListener(new WindowAdapter() {
@@ -202,6 +209,7 @@ public final class SwingChatWindow extends JFrame implements NodeListener {
         indexSplit.setResizeWeight(0.70);
         indexPanel.add(indexSplit, BorderLayout.CENTER);
         tabs.addTab("Network Index & Search", indexPanel);
+        tabs.addTab("Discovery (Networks & Nodes)", buildDiscoveryPanel());
 
         // Right Sidebar: Peers, Robot & Failure Simulation, System Log
         rightPanel.setLayout(new BoxLayout(rightPanel, BoxLayout.Y_AXIS));
@@ -280,7 +288,83 @@ public final class SwingChatWindow extends JFrame implements NodeListener {
         }
         int rowHeight = indexTable.getFontMetrics(indexTable.getFont()).getHeight() + 10;
         indexTable.setRowHeight(rowHeight);
+        networksTable.setFont(new Font(Font.SANS_SERIF, Font.PLAIN, currentFontSize));
+        if (networksTable.getTableHeader() != null) {
+            networksTable.getTableHeader().setFont(new Font(Font.SANS_SERIF, Font.BOLD, currentFontSize));
+        }
+        networksTable.setRowHeight(rowHeight);
         rightPanel.setPreferredSize(new Dimension(Math.max(360, currentFontSize * 23), 560));
+    }
+
+    private JPanel buildDiscoveryPanel() {
+        JPanel panel = new JPanel(new BorderLayout(6, 6));
+
+        JPanel controls = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 6));
+        networkNameField.setText(node.networkName());
+        JButton setNetBtn = new JButton("Set / Create Network");
+        setNetBtn.addActionListener(e -> updateNetworkName());
+        networkNameField.addActionListener(e -> updateNetworkName());
+
+        JButton scanNetsBtn = new JButton("Scan Networks");
+        scanNetsBtn.addActionListener(e -> node.scanForNetworks());
+
+        JButton joinNetBtn = new JButton("Join Selected Network");
+        joinNetBtn.addActionListener(e -> joinSelectedDiscoveredNetwork());
+
+        JButton discoverPeersBtn = new JButton("Discover Peers from Nodes");
+        discoverPeersBtn.addActionListener(e -> node.discoverPeersFromConnectedNodes());
+
+        controls.add(new JLabel("My Network:"));
+        controls.add(networkNameField);
+        controls.add(setNetBtn);
+        controls.add(scanNetsBtn);
+        controls.add(joinNetBtn);
+        controls.add(discoverPeersBtn);
+        panel.add(controls, BorderLayout.NORTH);
+
+        networksTable.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
+        JScrollPane tableScroll = new JScrollPane(networksTable);
+        tableScroll.setBorder(BorderFactory.createTitledBorder(
+                "Discovered Chat Networks on Host / LAN (Zero Starter Data Required)"
+        ));
+        panel.add(tableScroll, BorderLayout.CENTER);
+        return panel;
+    }
+
+    private void updateNetworkName() {
+        try {
+            node.setNetworkName(networkNameField.getText());
+            setTitle("CSC4010 P2P Chat — " + node.nickname()
+                    + " [" + node.shortNodeId() + " | net: " + node.networkName() + "]");
+            refreshHeader();
+        } catch (IllegalArgumentException ex) {
+            JOptionPane.showMessageDialog(this, ex.getMessage(), "Invalid Network Name", JOptionPane.WARNING_MESSAGE);
+        }
+    }
+
+    private void joinSelectedDiscoveredNetwork() {
+        int row = networksTable.getSelectedRow();
+        DiscoveredNetwork selected = networksTableModel.getNetworkAt(row);
+        if (selected == null) {
+            JOptionPane.showMessageDialog(
+                    this,
+                    "Select a discovered chat network from the table first (or click 'Scan Networks').",
+                    "Select Network",
+                    JOptionPane.INFORMATION_MESSAGE
+            );
+            return;
+        }
+        if (node.joinDiscoveredNetwork(selected.networkName())) {
+            networkNameField.setText(node.networkName());
+            refreshHeader();
+        } else {
+            JOptionPane.showMessageDialog(
+                    this,
+                    "Could not join network '" + selected.networkName() + "'. Try scanning again.",
+                    "Join Network",
+                    JOptionPane.WARNING_MESSAGE
+            );
+        }
     }
 
     private JPanel buildSimulationPanel() {
@@ -495,7 +579,8 @@ public final class SwingChatWindow extends JFrame implements NodeListener {
 
     private void refreshHeader() {
         endpointLabel.setText(String.format(
-                "NodeID: %s | UDP: %s:%d | Lamport: %d",
+                "Net: %s | Node: %s | UDP: %s:%d | L:%d",
+                node.networkName(),
                 node.shortNodeId(),
                 node.localDisplayAddress(),
                 node.listenPort(),
@@ -528,6 +613,10 @@ public final class SwingChatWindow extends JFrame implements NodeListener {
         }
     }
 
+    private void refreshDiscoveredNetworks(List<DiscoveredNetwork> networks) {
+        networksTableModel.setNetworks(networks);
+    }
+
     private void appendLog(String msg) {
         systemLogArea.append(msg + "\n");
         systemLogArea.setCaretPosition(systemLogArea.getDocument().getLength());
@@ -542,6 +631,11 @@ public final class SwingChatWindow extends JFrame implements NodeListener {
     @Override
     public void onPeersUpdated(List<PeerInfo> activePeers) {
         SwingUtilities.invokeLater(() -> refreshPeers(activePeers));
+    }
+
+    @Override
+    public void onNetworksDiscovered(List<DiscoveredNetwork> networks) {
+        SwingUtilities.invokeLater(() -> refreshDiscoveredNetworks(networks));
     }
 
     @Override
@@ -593,6 +687,56 @@ public final class SwingChatWindow extends JFrame implements NodeListener {
                     case STATUS -> String.valueOf(c.status());
                 };
                 case 6 -> c.content();
+                default -> "";
+            };
+        }
+    }
+
+    private static final class DiscoveredNetworksTableModel extends AbstractTableModel {
+        private static final String[] COLS = {"Network Name", "Est. Nodes", "Items", "Discovered Seed Nodes"};
+        private List<DiscoveredNetwork> rows = new ArrayList<>();
+
+        void setNetworks(List<DiscoveredNetwork> networks) {
+            this.rows = new ArrayList<>(networks);
+            fireTableDataChanged();
+        }
+
+        DiscoveredNetwork getNetworkAt(int row) {
+            return (row >= 0 && row < rows.size()) ? rows.get(row) : null;
+        }
+
+        @Override
+        public int getRowCount() {
+            return rows.size();
+        }
+
+        @Override
+        public int getColumnCount() {
+            return COLS.length;
+        }
+
+        @Override
+        public String getColumnName(int column) {
+            return COLS[column];
+        }
+
+        @Override
+        public Object getValueAt(int rowIndex, int columnIndex) {
+            DiscoveredNetwork net = rows.get(rowIndex);
+            return switch (columnIndex) {
+                case 0 -> net.networkName();
+                case 1 -> net.estimatedNodeCount();
+                case 2 -> net.maxObservedItemCount();
+                case 3 -> {
+                    StringBuilder sb = new StringBuilder();
+                    for (PeerEndpoint p : net.seedNodes()) {
+                        if (!sb.isEmpty()) {
+                            sb.append(", ");
+                        }
+                        sb.append(p.nickname()).append(" (").append(p.host()).append(":").append(p.port()).append(")");
+                    }
+                    yield sb.toString();
+                }
                 default -> "";
             };
         }

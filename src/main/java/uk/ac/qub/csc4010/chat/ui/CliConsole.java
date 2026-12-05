@@ -1,5 +1,6 @@
 package uk.ac.qub.csc4010.chat.ui;
 
+import uk.ac.qub.csc4010.chat.discovery.DiscoveredNetwork;
 import uk.ac.qub.csc4010.chat.model.ChatItem;
 import uk.ac.qub.csc4010.chat.model.IndexedChatItem;
 import uk.ac.qub.csc4010.chat.model.PeerInfo;
@@ -7,6 +8,7 @@ import uk.ac.qub.csc4010.chat.model.Priority;
 import uk.ac.qub.csc4010.chat.model.UserStatus;
 import uk.ac.qub.csc4010.chat.node.ChatNode;
 import uk.ac.qub.csc4010.chat.node.NodeListener;
+import uk.ac.qub.csc4010.chat.protocol.PeerEndpoint;
 
 import java.io.BufferedReader;
 import java.io.IOException;
@@ -63,6 +65,38 @@ public final class CliConsole implements NodeListener {
                 case "/help" -> printHelp();
                 case "/info" -> printNodeInfo();
                 case "/peers" -> printPeers();
+                case "/discover-peers" -> {
+                    node.discoverPeersFromConnectedNodes();
+                    sleepQuietly(150L);
+                    printPeers();
+                }
+                case "/networks", "/discover-nets" -> {
+                    node.scanForNetworks();
+                    sleepQuietly(200L);
+                    printDiscoveredNetworks();
+                }
+                case "/join-net" -> {
+                    String netArg = raw.substring(cmd.length()).trim();
+                    if (netArg.isEmpty()) {
+                        System.out.println("Usage: /join-net <networkName>");
+                    } else {
+                        if (!node.joinDiscoveredNetwork(netArg)) {
+                            node.scanForNetworks();
+                            sleepQuietly(250L);
+                            if (!node.joinDiscoveredNetwork(netArg)) {
+                                System.out.println("Chat network '" + netArg + "' not found via discovery.");
+                            }
+                        }
+                    }
+                }
+                case "/network" -> {
+                    String netArg = raw.substring(cmd.length()).trim();
+                    if (netArg.isEmpty()) {
+                        System.out.println("Current network: " + node.networkName() + " (Usage: /network <name>)");
+                    } else {
+                        node.setNetworkName(netArg);
+                    }
+                }
                 case "/messages" -> printMessages(node.indexedItems(), "Synchronised Chat Messages");
                 case "/index" -> printIndexTable(node.indexedItems(), "Network Data Index");
                 case "/join" -> {
@@ -224,14 +258,36 @@ public final class CliConsole implements NodeListener {
     }
 
     private void printNodeInfo() {
+        System.out.println(" Chat Network  : " + node.networkName());
         System.out.println(" Node Nickname : " + node.nickname());
         System.out.println(" Unique NodeID : " + node.nodeId());
         System.out.println(" UDP Endpoint  : " + node.localDisplayAddress() + ":" + node.listenPort());
         System.out.println(" Lamport Clock : " + node.currentLamportClock());
         System.out.println(" Active Peers  : " + node.activePeers().size()
+                + " | Discovered Nets: " + node.discoveredNetworks().size()
                 + " | Stored Items: " + node.dataStore().size()
                 + " | Malformed Rejected: " + node.malformedPacketsRejected());
         System.out.println(" Fault Sim     : " + node.failureSimulator());
+    }
+
+    private void printDiscoveredNetworks() {
+        List<DiscoveredNetwork> nets = node.discoveredNetworks();
+        if (nets.isEmpty()) {
+            System.out.println("No external chat networks discovered yet on local host/LAN.");
+            return;
+        }
+        System.out.println("--- Discovered Chat Networks (" + nets.size() + ") ---");
+        for (DiscoveredNetwork net : nets) {
+            StringBuilder seeds = new StringBuilder();
+            for (PeerEndpoint s : net.seedNodes()) {
+                if (!seeds.isEmpty()) {
+                    seeds.append(", ");
+                }
+                seeds.append(s.nickname()).append("@").append(s.host()).append(":").append(s.port());
+            }
+            System.out.printf("  * %-16s | estNodes=%d | items=%d | seeds=[%s]%n",
+                    net.networkName(), net.estimatedNodeCount(), net.maxObservedItemCount(), seeds);
+        }
     }
 
     private void printPeers() {
@@ -287,8 +343,12 @@ public final class CliConsole implements NodeListener {
                   /index                                      Show network index table
                   /get <index|itemId>                         Retrieve full item by index or UUID
                   /search <query>                             Search indexed items
-                  /join <host>:<port>                         Join network via peer
+                  /join <host>:<port>                         Join network via known peer IP:port
+                  /networks                                   Scan & list chat networks without starter data
+                  /join-net <networkName>                     Join a discovered chat network by name
+                  /network <name>                             Switch/create a named chat network
                   /peers                                      List connected peers
+                  /discover-peers                             Query connected peers to discover other nodes
                   /nick <name>                                Update friendly nickname
                   /robot start [ms] | /robot stop             Automated robot chat generator
                   /fail drop <0..100> | delay <ms> | sever <on|off> | malformed [mode] | crash
@@ -319,6 +379,14 @@ public final class CliConsole implements NodeListener {
         String host = spec.substring(0, colon).trim();
         int port = Integer.parseInt(spec.substring(colon + 1).trim());
         return new HostPort(host, port);
+    }
+
+    private static void sleepQuietly(long ms) {
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     private static String truncate(String s, int max) {

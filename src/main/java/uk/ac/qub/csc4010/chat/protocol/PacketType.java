@@ -7,8 +7,11 @@ public enum PacketType {
     JOIN_REQ,
     WELCOME,
     PEER_JOINED,
+    PEER_LIST,
     DATA_ITEM,
     ACK,
     HEARTBEAT,
-    LEAVE
+    LEAVE,
+    NET_DISCOVER_REQ,
+    NET_ANNOUNCE
 }

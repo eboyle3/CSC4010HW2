@@ -14,7 +14,19 @@ This compiles the project targeting Java 17, runs the JUnit 5 unit and multi-nod
 
 By default, launching the JAR opens the minimal **Swing GUI** (and automatically falls back to CLI mode on headless machines, or when `--nogui` / `--cli` is passed).
 
-### 1. Local Multi-Node Execution (Same Host)
+### 1. Zero-Configuration Discovery (No Starter IP/Port Needed)
+
+```bash
+# Terminal / Machine 1 — Start a node on named network 'lab-alpha'
+java -jar target/p2p-chat-1.0.0.jar --nick Alice --network lab-alpha
+
+# Terminal / Machine 2 — Auto-discover and join without specifying any IP or port
+java -jar target/p2p-chat-1.0.0.jar --nick Bob --auto-join
+```
+
+Or open the **Discovery (Networks & Nodes)** tab in the Swing GUI (or run `/networks` and `/join-net <name>` in CLI) to browse all active chat networks on the host/LAN and join any network with one click.
+
+### 2. Explicit Peer Connection (Localhost, VMs, or Physical Lab Machines)
 
 ```bash
 # Terminal 1 — Start initial node on UDP port 5001
@@ -27,7 +39,7 @@ java -jar target/p2p-chat-1.0.0.jar --port 5002 --nick Bob --peer 127.0.0.1:5001
 java -jar target/p2p-chat-1.0.0.jar --port 5003 --nick Charlie --peer 127.0.0.1:5002 --robot 2000
 ```
 
-### 2. Execution Across Multiple VMs or Physical Lab Machines
+### 3. Execution Across Multiple VMs or Physical Lab Machines
 
 Ensure the chosen UDP port is reachable between machines on the lab LAN:
 
@@ -54,7 +66,11 @@ java -jar target/p2p-chat-1.0.0.jar --port 5000 --nick LabPC-3 --peer 10.0.0.12:
 - `/get <index|itemId>` — Retrieve full item details by `#index` or UUID/prefix
 - `/search <query>` — Search indexed items by text, topic, priority, status, sender, or UUID
 - `/join <host>:<port>` — Join network via a known peer
+- `/networks` — Broadcast zero-config discovery scan and list available chat networks
+- `/join-net <networkName>` — Join a discovered chat network without needing an IP or port
+- `/network <name>` — Switch or create a named chat network
 - `/peers` — List active mesh peers and unique node UUIDs
+- `/discover-peers` — Query connected peers to discover additional mesh nodes
 - `/robot start [ms]` / `/robot stop` — Start/stop automated example chat generation
 - `/fail drop <0..100>` | `/fail delay <ms>` | `/fail sever <on|off>` | `/fail malformed [mode]` | `/fail crash` — Simulate unreliable UDP links, malformed packets, or abrupt crashes
 - `/quit` — Send `LEAVE` and shut down cleanly

@@ -1,4 +1,6 @@
 /home/eoin/Projects/CSC4010HW2/src/main/java/uk/ac/qub/csc4010/chat/Main.java
+/home/eoin/Projects/CSC4010HW2/src/main/java/uk/ac/qub/csc4010/chat/discovery/DiscoveredNetwork.java
+/home/eoin/Projects/CSC4010HW2/src/main/java/uk/ac/qub/csc4010/chat/discovery/NetworkDiscoveryService.java
 /home/eoin/Projects/CSC4010HW2/src/main/java/uk/ac/qub/csc4010/chat/model/ChatItem.java
 /home/eoin/Projects/CSC4010HW2/src/main/java/uk/ac/qub/csc4010/chat/model/IndexedChatItem.java
 /home/eoin/Projects/CSC4010HW2/src/main/java/uk/ac/qub/csc4010/chat/model/ItemType.java

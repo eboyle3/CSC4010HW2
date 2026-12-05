@@ -1,8 +1,11 @@
 package uk.ac.qub.csc4010.chat;
 
+import uk.ac.qub.csc4010.chat.discovery.DiscoveredNetwork;
+import uk.ac.qub.csc4010.chat.discovery.NetworkDiscoveryService;
 import uk.ac.qub.csc4010.chat.net.FailureSimulator;
 import uk.ac.qub.csc4010.chat.node.ChatNode;
 import uk.ac.qub.csc4010.chat.node.NodeConfig;
+import uk.ac.qub.csc4010.chat.protocol.Packet;
 import uk.ac.qub.csc4010.chat.ui.CliConsole;
 import uk.ac.qub.csc4010.chat.ui.SwingChatWindow;
 
@@ -26,6 +29,10 @@ public final class Main {
         int port = 0;
         String advertiseHost = null;
         String nickname = "Node-" + ThreadLocalRandom.current().nextInt(1000, 9999);
+        String networkName = Packet.DEFAULT_NETWORK;
+        boolean explicitNetwork = false;
+        int discoveryPort = NetworkDiscoveryService.DEFAULT_DISCOVERY_PORT;
+        boolean autoJoin = false;
         List<CliConsole.HostPort> bootstrapPeers = new ArrayList<>();
         boolean noGui = false;
         boolean startRobot = false;
@@ -41,6 +48,12 @@ public final class Main {
                 case "--port", "-p" -> port = Integer.parseInt(requireNext(args, ++i, arg));
                 case "--advertise-host" -> advertiseHost = requireNext(args, ++i, arg);
                 case "--nick", "-n" -> nickname = requireNext(args, ++i, arg);
+                case "--network", "-N" -> {
+                    networkName = requireNext(args, ++i, arg);
+                    explicitNetwork = true;
+                }
+                case "--discovery-port" -> discoveryPort = Integer.parseInt(requireNext(args, ++i, arg));
+                case "--auto-join" -> autoJoin = true;
                 case "--peer", "-j" -> bootstrapPeers.add(CliConsole.parseHostPort(requireNext(args, ++i, arg)));
                 case "--nogui", "--cli" -> noGui = true;
                 case "--robot" -> {
@@ -64,7 +77,7 @@ public final class Main {
             }
         }
 
-        NodeConfig config = NodeConfig.defaults(bindHost, port, advertiseHost, nickname);
+        NodeConfig config = NodeConfig.defaults(bindHost, port, advertiseHost, nickname, networkName, discoveryPort);
         FailureSimulator simulator = new FailureSimulator(dropRate, delayMs, false);
         ChatNode node = new ChatNode(config, simulator);
         node.start();
@@ -77,6 +90,10 @@ public final class Main {
 
         for (CliConsole.HostPort peer : bootstrapPeers) {
             node.joinPeer(peer.host(), peer.port());
+        }
+
+        if (autoJoin && bootstrapPeers.isEmpty()) {
+            performAutoJoin(node, explicitNetwork ? networkName : null);
         }
 
         if (startRobot) {
@@ -92,6 +109,25 @@ public final class Main {
                 SwingChatWindow win = new SwingChatWindow(node, initialFontSize);
                 win.setVisible(true);
             });
+        }
+    }
+
+    private static void performAutoJoin(ChatNode node, String preferredNetwork) throws InterruptedException {
+        node.scanForNetworks();
+        long deadline = System.currentTimeMillis() + 1_200L;
+        while (System.currentTimeMillis() < deadline) {
+            List<DiscoveredNetwork> nets = node.discoveredNetworks();
+            if (!nets.isEmpty()) {
+                if (preferredNetwork != null) {
+                    if (node.joinDiscoveredNetwork(preferredNetwork)) {
+                        return;
+                    }
+                } else {
+                    node.joinDiscoveredNetwork(nets.get(0).networkName());
+                    return;
+                }
+            }
+            Thread.sleep(80L);
         }
     }
 
@@ -111,6 +147,9 @@ public final class Main {
                   --port, -p <port>           UDP port to listen on (default: 0 = ephemeral)
                   --advertise-host <ip>       Explicit LAN IP to advertise across physical machines/VMs
                   --nick, -n <nickname>       Friendly display nickname for this node
+                  --network, -N <name>        Chat network name (default: default)
+                  --auto-join                 Auto-discover and join an active chat network with zero starter data
+                  --discovery-port <port>     UDP multicast/broadcast port for network discovery (default: 54010)
                   --peer, -j <host:port>      Bootstrap peer address to join on startup (repeatable)
                   --nogui, --cli              Run interactive terminal CLI instead of Swing GUI
                   --robot [intervalMs]        Enable automated robot chat generation (default: 2500 ms)

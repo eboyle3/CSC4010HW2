@@ -13,6 +13,8 @@ uk/ac/qub/csc4010/chat/net/FailureSimulator.class
 uk/ac/qub/csc4010/chat/protocol/MalformedPacketException.class
 uk/ac/qub/csc4010/chat/node/ChatNode$PendingJoin.class
 uk/ac/qub/csc4010/chat/node/NodeListener.class
+uk/ac/qub/csc4010/chat/discovery/NetworkDiscoveryService$ObservedAnnouncement.class
+uk/ac/qub/csc4010/chat/discovery/DiscoveredNetwork.class
 uk/ac/qub/csc4010/chat/protocol/PeerEndpoint.class
 uk/ac/qub/csc4010/chat/model/IndexedChatItem.class
 uk/ac/qub/csc4010/chat/ui/CliConsole.class
@@ -24,6 +26,8 @@ uk/ac/qub/csc4010/chat/protocol/PacketType.class
 uk/ac/qub/csc4010/chat/Main.class
 uk/ac/qub/csc4010/chat/node/ChatNode$PendingDelivery.class
 uk/ac/qub/csc4010/chat/model/ChatItem$1.class
+uk/ac/qub/csc4010/chat/discovery/NetworkDiscoveryService.class
+uk/ac/qub/csc4010/chat/ui/SwingChatWindow$DiscoveredNetworksTableModel.class
 uk/ac/qub/csc4010/chat/ui/SwingChatWindow$1.class
 uk/ac/qub/csc4010/chat/ui/SwingChatWindow$IndexTableModel.class
 uk/ac/qub/csc4010/chat/protocol/Packet.class

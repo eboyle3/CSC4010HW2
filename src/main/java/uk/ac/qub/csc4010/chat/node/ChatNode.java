@@ -1,5 +1,7 @@
 package uk.ac.qub.csc4010.chat.node;
 
+import uk.ac.qub.csc4010.chat.discovery.DiscoveredNetwork;
+import uk.ac.qub.csc4010.chat.discovery.NetworkDiscoveryService;
 import uk.ac.qub.csc4010.chat.model.ChatItem;
 import uk.ac.qub.csc4010.chat.model.IndexedChatItem;
 import uk.ac.qub.csc4010.chat.model.PeerInfo;
@@ -8,6 +10,7 @@ import uk.ac.qub.csc4010.chat.model.UserStatus;
 import uk.ac.qub.csc4010.chat.net.FailureSimulator;
 import uk.ac.qub.csc4010.chat.protocol.MalformedPacketException;
 import uk.ac.qub.csc4010.chat.protocol.Packet;
+import uk.ac.qub.csc4010.chat.protocol.PacketType;
 import uk.ac.qub.csc4010.chat.protocol.PeerEndpoint;
 import uk.ac.qub.csc4010.chat.protocol.WireCodec;
 import uk.ac.qub.csc4010.chat.store.DataStore;
@@ -41,7 +44,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Symmetrical Peer-to-Peer chat node operating over UDP without any central coordinator.
+ * Symmetrical Peer-to-Peer chat node operating over UDP without any central coordinator,
+ * supporting both zero-config chat network discovery and periodic peer-to-peer node discovery.
  */
 public final class ChatNode implements Closeable {
 
@@ -58,12 +62,14 @@ public final class ChatNode implements Closeable {
     private final UUID nodeId = UUID.randomUUID();
     private final NodeConfig config;
     private volatile String nickname;
+    private volatile String networkName;
 
     private final DataStore dataStore = new DataStore();
     private final FailureSimulator failureSimulator;
     private final Map<UUID, PeerInfo> peers = new ConcurrentHashMap<>();
     private final Map<UUID, PendingDelivery> pendingDeliveries = new ConcurrentHashMap<>();
     private final Map<InetSocketAddress, PendingJoin> pendingJoins = new ConcurrentHashMap<>();
+    private final Map<UUID, Long> recentDiscoveryProbes = new ConcurrentHashMap<>();
     private final List<NodeListener> listeners = new CopyOnWriteArrayList<>();
 
     private final AtomicLong lamportClock = new AtomicLong(0L);
@@ -72,6 +78,7 @@ public final class ChatNode implements Closeable {
     private final AtomicBoolean running = new AtomicBoolean(false);
 
     private DatagramSocket socket;
+    private NetworkDiscoveryService networkDiscovery;
     private int actualListenPort;
     private Thread receiverThread;
     private ScheduledExecutorService scheduler;
@@ -115,6 +122,7 @@ public final class ChatNode implements Closeable {
     public ChatNode(NodeConfig config, FailureSimulator failureSimulator) {
         this.config = Objects.requireNonNull(config, "config must not be null");
         this.nickname = config.nickname();
+        this.networkName = config.networkName();
         this.failureSimulator = Objects.requireNonNull(failureSimulator, "failureSimulator must not be null");
     }
 
@@ -143,6 +151,24 @@ public final class ChatNode implements Closeable {
         this.receiverThread.setDaemon(true);
         this.receiverThread.start();
 
+        if (config.discoveryPort() > 0) {
+            long ttlMs = Math.max(8_000L, config.networkBeaconIntervalMs() * 4);
+            NetworkDiscoveryService svc = new NetworkDiscoveryService(
+                    config.discoveryPort(),
+                    ttlMs,
+                    nodeId,
+                    this::handleDiscoveryChannelPacket,
+                    this::emitSystemEvent
+            );
+            try {
+                svc.start();
+                this.networkDiscovery = svc;
+            } catch (IOException ioe) {
+                emitSystemEvent("LAN network discovery unavailable on UDP port "
+                        + config.discoveryPort() + ": " + ioe.getMessage());
+            }
+        }
+
         long retryCheckMs = Math.max(25L, config.ackRetryIntervalMs() / 2);
         scheduler.scheduleAtFixedRate(this::processRetries, retryCheckMs, retryCheckMs, TimeUnit.MILLISECONDS);
         scheduler.scheduleAtFixedRate(
@@ -154,8 +180,27 @@ public final class ChatNode implements Closeable {
         long reaperCheckMs = Math.max(50L, config.heartbeatIntervalMs() / 3);
         scheduler.scheduleAtFixedRate(this::reapTimedOutPeers, reaperCheckMs, reaperCheckMs, TimeUnit.MILLISECONDS);
 
-        emitSystemEvent("Node started: " + nickname + " (" + nodeId + ") listening on UDP "
-                + localDisplayAddress() + ":" + actualListenPort);
+        // Periodic P2P node discovery from connected peers
+        scheduler.scheduleAtFixedRate(
+                this::exchangePeerListsWithNeighbors,
+                config.peerDiscoveryIntervalMs(),
+                config.peerDiscoveryIntervalMs(),
+                TimeUnit.MILLISECONDS
+        );
+
+        // Periodic chat network beacon & initial network scan
+        if (this.networkDiscovery != null) {
+            scheduler.scheduleAtFixedRate(
+                    this::broadcastNetworkBeacon,
+                    100L,
+                    config.networkBeaconIntervalMs(),
+                    TimeUnit.MILLISECONDS
+            );
+            scanForNetworks();
+        }
+
+        emitSystemEvent("Node started: " + nickname + " (" + nodeId + ") on network '"
+                + networkName + "' listening on UDP " + localDisplayAddress() + ":" + actualListenPort);
     }
 
     public UUID nodeId() {
@@ -175,7 +220,41 @@ public final class ChatNode implements Closeable {
             throw new IllegalArgumentException("Nickname must not be blank");
         }
         this.nickname = newNickname.trim();
+        broadcastNetworkBeacon();
         emitSystemEvent("Nickname updated to '" + this.nickname + "'");
+    }
+
+    public String networkName() {
+        return networkName;
+    }
+
+    /**
+     * Switches or sets this node's active chat network name. If currently connected to peers
+     * on another network, politely leaves those peers first.
+     */
+    public synchronized void setNetworkName(String targetNetwork) {
+        if (targetNetwork == null || targetNetwork.isBlank()) {
+            throw new IllegalArgumentException("Network name must not be blank");
+        }
+        String normalized = targetNetwork.trim();
+        if (normalized.equalsIgnoreCase(this.networkName)) {
+            this.networkName = normalized;
+            return;
+        }
+        String previous = this.networkName;
+        if (!peers.isEmpty() && !failureSimulator.isLinkSevered() && socket != null && !socket.isClosed()) {
+            byte[] leaveBytes = WireCodec.encode(Packet.leave(previous, nodeId, nickname, actualListenPort, nextLamport()));
+            for (PeerInfo peer : peers.values()) {
+                sendRawBytesDirect(leaveBytes, peer.address());
+            }
+        }
+        peers.clear();
+        pendingDeliveries.clear();
+        pendingJoins.clear();
+        this.networkName = normalized;
+        notifyPeersUpdated();
+        broadcastNetworkBeacon();
+        emitSystemEvent("Switched active chat network from '" + previous + "' to '" + normalized + "'");
     }
 
     public int listenPort() {
@@ -218,6 +297,59 @@ public final class ChatNode implements Closeable {
         return List.copyOf(list);
     }
 
+    public List<DiscoveredNetwork> discoveredNetworks() {
+        NetworkDiscoveryService svc = this.networkDiscovery;
+        return svc == null ? List.of() : svc.discoveredNetworks();
+    }
+
+    /**
+     * Actively broadcasts a zero-starter-data discovery query to find chat networks on the host/LAN.
+     */
+    public void scanForNetworks() {
+        ensureRunning();
+        NetworkDiscoveryService svc = this.networkDiscovery;
+        if (svc == null || failureSimulator.isLinkSevered()) {
+            return;
+        }
+        Packet req = Packet.netDiscoverRequest(networkName, nodeId, nickname, actualListenPort, nextLamport());
+        svc.multicastAndBroadcast(req);
+        broadcastNetworkBeacon();
+        emitSystemEvent("Broadcasted chat network discovery scan on UDP port " + svc.discoveryPort());
+    }
+
+    /**
+     * Joins a discovered chat network by name without requiring a manually supplied IP or port.
+     */
+    public boolean joinDiscoveredNetwork(String targetNetworkName) {
+        ensureRunning();
+        NetworkDiscoveryService svc = this.networkDiscovery;
+        if (svc == null) {
+            return false;
+        }
+        Optional<DiscoveredNetwork> found = svc.findNetwork(targetNetworkName);
+        if (found.isEmpty() || found.get().seedNodes().isEmpty()) {
+            return false;
+        }
+        DiscoveredNetwork net = found.get();
+        setNetworkName(net.networkName());
+        for (PeerEndpoint seed : net.seedNodes()) {
+            if (!seed.nodeId().equals(this.nodeId)) {
+                joinPeer(seed.host(), seed.port());
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Triggers an immediate peer-list exchange with all connected peers to discover other nodes.
+     */
+    public int discoverPeersFromConnectedNodes() {
+        ensureRunning();
+        int count = exchangePeerListsWithNeighbors();
+        emitSystemEvent("Exchanged peer discovery lists with " + count + " connected peer(s)");
+        return count;
+    }
+
     public List<IndexedChatItem> indexedItems() {
         return dataStore.getIndexedItems();
     }
@@ -248,9 +380,20 @@ public final class ChatNode implements Closeable {
         }
         long now = System.currentTimeMillis();
         pendingJoins.put(target, new PendingJoin(target, now));
-        Packet joinReq = Packet.joinRequest(nodeId, nickname, actualListenPort, nextLamport());
+        Packet joinReq = Packet.joinRequest(networkName, nodeId, nickname, actualListenPort, nextLamport());
         sendRawPacket(WireCodec.encode(joinReq), target, true);
-        emitSystemEvent("Sent JOIN_REQ to " + target.getHostString() + ":" + target.getPort());
+        emitSystemEvent("Sent JOIN_REQ for network '" + networkName + "' to "
+                + target.getHostString() + ":" + target.getPort());
+    }
+
+    /**
+     * Register a direct bootstrap link to another peer (used in testing transitive peer discovery
+     * or manual neighbor seeding without initial full-mesh broadcast).
+     */
+    public void registerDirectPeer(UUID peerNodeId, String peerNickname, String host, int port) {
+        ensureRunning();
+        InetSocketAddress addr = new InetSocketAddress(host, port);
+        upsertPeer(peerNodeId, peerNickname, addr, System.currentTimeMillis());
     }
 
     /**
@@ -295,7 +438,7 @@ public final class ChatNode implements Closeable {
         }
         for (PeerInfo peer : peers.values()) {
             sendReliable(
-                    Packet.dataItem(nodeId, nickname, actualListenPort, nextLamport(), item),
+                    Packet.dataItem(networkName, nodeId, nickname, actualListenPort, nextLamport(), item),
                     peer.nodeId(),
                     peer.address()
             );
@@ -380,7 +523,7 @@ public final class ChatNode implements Closeable {
             case "truncated" -> "P2PCHAT/1|0\ntype=DATA_ITEM\n".getBytes(StandardCharsets.UTF_8);
             case "binary" -> new byte[]{(byte) 0xFF, (byte) 0xFE, 0x00, (byte) 0xC3, 0x28, 0x0A, 0x13};
             default -> {
-                byte[] valid = WireCodec.encode(Packet.heartbeat(nodeId, nickname, actualListenPort, nextLamport()));
+                byte[] valid = WireCodec.encode(Packet.heartbeat(networkName, nodeId, nickname, actualListenPort, nextLamport()));
                 valid[valid.length - 2] ^= 0x5A; // Flip bits so CRC32 fails
                 yield valid;
             }
@@ -416,9 +559,13 @@ public final class ChatNode implements Closeable {
             return;
         }
         if (!failureSimulator.isLinkSevered() && socket != null && !socket.isClosed()) {
-            byte[] leaveBytes = WireCodec.encode(Packet.leave(nodeId, nickname, actualListenPort, nextLamport()));
+            Packet leavePkt = Packet.leave(networkName, nodeId, nickname, actualListenPort, nextLamport());
+            byte[] leaveBytes = WireCodec.encode(leavePkt);
             for (PeerInfo peer : peers.values()) {
                 sendRawBytesDirect(leaveBytes, peer.address());
+            }
+            if (networkDiscovery != null) {
+                networkDiscovery.multicastAndBroadcast(leavePkt);
             }
         }
         stopInternalResources();
@@ -431,6 +578,10 @@ public final class ChatNode implements Closeable {
             rt.cancel(true);
             this.robotTask = null;
         }
+        if (networkDiscovery != null) {
+            networkDiscovery.close();
+            this.networkDiscovery = null;
+        }
         if (scheduler != null) {
             scheduler.shutdownNow();
         }
@@ -439,6 +590,71 @@ public final class ChatNode implements Closeable {
         if (socket != null && !socket.isClosed()) {
             socket.close();
         }
+    }
+
+    private void handleDiscoveryChannelPacket(Packet packet, InetAddress sourceIp) {
+        if (!running.get() || failureSimulator.isLinkSevered() || packet.senderId().equals(this.nodeId)) {
+            return;
+        }
+        onReceiveLamport(packet.lamportClock());
+        switch (packet.type()) {
+            case NET_DISCOVER_REQ -> replyWithNetworkAnnouncement(sourceIp, packet.senderListenPort());
+            case NET_ANNOUNCE -> {
+                NetworkDiscoveryService svc = this.networkDiscovery;
+                if (svc != null) {
+                    svc.recordAnnouncement(packet, sourceIp);
+                    notifyNetworksDiscovered();
+                }
+            }
+            case LEAVE -> {
+                NetworkDiscoveryService svc = this.networkDiscovery;
+                if (svc != null) {
+                    svc.removeNode(packet.senderId());
+                    notifyNetworksDiscovered();
+                }
+            }
+            default -> {
+                // Mesh packets belong on the unicast ChatNode socket
+            }
+        }
+    }
+
+    private void replyWithNetworkAnnouncement(InetAddress requesterIp, int requesterListenPort) {
+        Packet announce = Packet.netAnnounce(
+                networkName,
+                nodeId,
+                nickname,
+                actualListenPort,
+                nextLamport(),
+                peers.size() + 1,
+                dataStore.size()
+        );
+        InetSocketAddress unicastTarget = new InetSocketAddress(requesterIp.getHostAddress(), requesterListenPort);
+        sendRawPacket(WireCodec.encode(announce), unicastTarget, false);
+        NetworkDiscoveryService svc = this.networkDiscovery;
+        if (svc != null) {
+            svc.multicastAndBroadcast(announce);
+        }
+    }
+
+    private void broadcastNetworkBeacon() {
+        if (!running.get() || failureSimulator.isLinkSevered()) {
+            return;
+        }
+        NetworkDiscoveryService svc = this.networkDiscovery;
+        if (svc == null) {
+            return;
+        }
+        Packet announce = Packet.netAnnounce(
+                networkName,
+                nodeId,
+                nickname,
+                actualListenPort,
+                nextLamport(),
+                peers.size() + 1,
+                dataStore.size()
+        );
+        svc.multicastAndBroadcast(announce);
     }
 
     private void receiveLoop() {
@@ -461,7 +677,6 @@ public final class ChatNode implements Closeable {
             }
 
             if (failureSimulator.isLinkSevered()) {
-                // Node is simulating total network isolation
                 continue;
             }
 
@@ -498,16 +713,41 @@ public final class ChatNode implements Closeable {
         }
 
         onReceiveLamport(packet.lamportClock());
+
+        // Handle network discovery packets even across different network names
+        if (packet.type() == PacketType.NET_DISCOVER_REQ) {
+            replyWithNetworkAnnouncement(sourceIp, packet.senderListenPort());
+            return;
+        }
+        if (packet.type() == PacketType.NET_ANNOUNCE) {
+            NetworkDiscoveryService svc = this.networkDiscovery;
+            if (svc != null) {
+                svc.recordAnnouncement(packet, sourceIp);
+                notifyNetworksDiscovered();
+            }
+            return;
+        }
+
+        // Isolate intra-network P2P traffic by chat network name
+        if (!packet.networkName().equalsIgnoreCase(this.networkName)) {
+            if (packet.type() == PacketType.JOIN_REQ) {
+                emitSystemEvent("Ignored JOIN_REQ from " + packet.senderNickname()
+                        + " targeting network '" + packet.networkName()
+                        + "' (local network is '" + this.networkName + "')");
+            }
+            return;
+        }
+
         long now = System.currentTimeMillis();
         String observedHost = sourceIp.getHostAddress();
         InetSocketAddress senderEndpoint = new InetSocketAddress(observedHost, packet.senderListenPort());
 
-        if (packet.type() != uk.ac.qub.csc4010.chat.protocol.PacketType.LEAVE) {
+        if (packet.type() != PacketType.LEAVE) {
             upsertPeer(packet.senderId(), packet.senderNickname(), senderEndpoint, now);
         }
 
         if (packet.ackRequired()) {
-            Packet ack = Packet.ack(nodeId, nickname, actualListenPort, nextLamport(), packet.packetId());
+            Packet ack = Packet.ack(networkName, nodeId, nickname, actualListenPort, nextLamport(), packet.packetId());
             sendRawPacket(WireCodec.encode(ack), senderEndpoint, true);
         }
 
@@ -518,18 +758,18 @@ public final class ChatNode implements Closeable {
                 }
             }
             case JOIN_REQ -> handleJoinRequest(packet.senderId(), packet.senderNickname(), senderEndpoint);
-            case WELCOME -> handleWelcome(senderEndpoint, packet.peers(), now);
+            case WELCOME -> handleWelcome(packet.senderId(), senderEndpoint, packet.peers());
             case PEER_JOINED -> {
                 PeerEndpoint p = packet.announcedPeer();
-                if (p != null && !p.nodeId().equals(this.nodeId) && !p.nodeId().equals(packet.senderId())) {
-                    boolean added = upsertPeer(p.nodeId(), p.nickname(), p.toSocketAddress(), now);
-                    if (added) {
-                        // Send a direct heartbeat so bidirectional routing is established immediately
-                        Packet hb = Packet.heartbeat(nodeId, nickname, actualListenPort, nextLamport());
-                        sendRawPacket(WireCodec.encode(hb), p.toSocketAddress(), true);
-                    }
+                if (p != null && !p.nodeId().equals(this.nodeId)
+                        && !p.nodeId().equals(packet.senderId())
+                        && !peers.containsKey(p.nodeId())) {
+                    // Probe candidate directly; only add to active peers once it responds directly
+                    Packet hb = Packet.heartbeat(networkName, nodeId, nickname, actualListenPort, nextLamport());
+                    sendRawPacket(WireCodec.encode(hb), p.toSocketAddress(), true);
                 }
             }
+            case PEER_LIST -> handlePeerList(packet.senderNickname(), sourceIp, packet.peers(), now);
             case DATA_ITEM -> {
                 ChatItem item = packet.chatItem();
                 if (item != null) {
@@ -543,26 +783,22 @@ public final class ChatNode implements Closeable {
                 // upsertPeer already refreshed liveness timestamp
             }
             case LEAVE -> handlePeerLeave(packet.senderId(), packet.senderNickname());
+            case NET_DISCOVER_REQ, NET_ANNOUNCE -> {
+                // Handled above
+            }
         }
     }
 
     private void handleJoinRequest(UUID joinerId, String joinerNick, InetSocketAddress joinerEndpoint) {
-        List<PeerEndpoint> snapshotForJoiner = new ArrayList<>();
+        List<PeerEndpoint> snapshotForJoiner = buildPeerEndpointsForRecipient(joinerId, joinerEndpoint);
         List<PeerInfo> otherPeers = new ArrayList<>();
         for (PeerInfo existing : peers.values()) {
             if (!existing.nodeId().equals(joinerId)) {
                 otherPeers.add(existing);
-                String reachableHost = resolveHostForRecipient(existing.address(), joinerEndpoint);
-                snapshotForJoiner.add(new PeerEndpoint(
-                        existing.nodeId(),
-                        existing.nickname(),
-                        reachableHost,
-                        existing.address().getPort()
-                ));
             }
         }
 
-        Packet welcome = Packet.welcome(nodeId, nickname, actualListenPort, nextLamport(), snapshotForJoiner);
+        Packet welcome = Packet.welcome(networkName, nodeId, nickname, actualListenPort, nextLamport(), snapshotForJoiner);
         sendReliable(welcome, joinerId, joinerEndpoint);
 
         // Announce the new peer to all existing peers in the mesh
@@ -574,44 +810,118 @@ public final class ChatNode implements Closeable {
                     joinerHostForOther,
                     joinerEndpoint.getPort()
             );
-            Packet notice = Packet.peerJoined(nodeId, nickname, actualListenPort, nextLamport(), announced);
+            Packet notice = Packet.peerJoined(networkName, nodeId, nickname, actualListenPort, nextLamport(), announced);
             sendReliable(notice, other.nodeId(), other.address());
         }
 
         // Synchronise all current network chat data items to the newly joined node
         List<ChatItem> history = dataStore.getAllItems();
         for (ChatItem item : history) {
-            Packet syncPkt = Packet.dataItem(nodeId, nickname, actualListenPort, nextLamport(), item);
+            Packet syncPkt = Packet.dataItem(networkName, nodeId, nickname, actualListenPort, nextLamport(), item);
             sendReliable(syncPkt, joinerId, joinerEndpoint);
         }
         emitSystemEvent("Welcomed peer " + joinerNick + " (" + joinerId.toString().substring(0, 8)
-                + ") and queued " + history.size() + " existing item(s) for sync");
+                + ") on network '" + networkName + "' and queued " + history.size() + " existing item(s) for sync");
     }
 
-    private void handleWelcome(InetSocketAddress welcomerAddr, List<PeerEndpoint> discoveredPeers, long now) {
+    private void handleWelcome(UUID welcomerId, InetSocketAddress welcomerAddr, List<PeerEndpoint> discoveredPeers) {
         pendingJoins.entrySet().removeIf(entry ->
                 entry.getKey().getPort() == welcomerAddr.getPort()
                         && (entry.getKey().equals(welcomerAddr)
                         || isLoopbackEquivalent(entry.getKey().getAddress(), welcomerAddr.getAddress()))
         );
 
+        // Share any pre-existing local items back to the welcomer (idempotent via itemId deduplication)
+        for (ChatItem item : dataStore.getAllItems()) {
+            Packet syncPkt = Packet.dataItem(networkName, nodeId, nickname, actualListenPort, nextLamport(), item);
+            sendReliable(syncPkt, welcomerId, welcomerAddr);
+        }
+
         for (PeerEndpoint p : discoveredPeers) {
-            if (p.nodeId().equals(this.nodeId)) {
+            if (p.nodeId().equals(this.nodeId) || peers.containsKey(p.nodeId())) {
                 continue;
             }
             InetSocketAddress peerSocketAddr = p.toSocketAddress();
-            upsertPeer(p.nodeId(), p.nickname(), peerSocketAddr, now);
-
             String myHostForPeer = resolveSelfHostFor(peerSocketAddr);
             PeerEndpoint selfEndpoint = new PeerEndpoint(nodeId, nickname, myHostForPeer, actualListenPort);
-            Packet greet = Packet.peerJoined(nodeId, nickname, actualListenPort, nextLamport(), selfEndpoint);
-            sendReliable(greet, p.nodeId(), peerSocketAddr);
+            Packet greet = Packet.peerJoined(networkName, nodeId, nickname, actualListenPort, nextLamport(), selfEndpoint);
+            sendRawPacket(WireCodec.encode(greet), peerSocketAddr, true);
         }
+    }
+
+    private void handlePeerList(String viaPeerNick, InetAddress viaSourceIp, List<PeerEndpoint> advertisedPeers, long now) {
+        long probeCooldownMs = Math.max(config.peerTimeoutMs(), 1_000L);
+        for (PeerEndpoint candidate : advertisedPeers) {
+            if (candidate.nodeId().equals(this.nodeId) || peers.containsKey(candidate.nodeId())) {
+                continue;
+            }
+            Long lastProbed = recentDiscoveryProbes.get(candidate.nodeId());
+            if (lastProbed != null && (now - lastProbed) < probeCooldownMs) {
+                continue;
+            }
+            recentDiscoveryProbes.put(candidate.nodeId(), now);
+
+            InetSocketAddress candidateAddr = candidate.toSocketAddress();
+            if (candidateAddr.getAddress() != null
+                    && candidateAddr.getAddress().isLoopbackAddress()
+                    && !viaSourceIp.isLoopbackAddress()) {
+                candidateAddr = new InetSocketAddress(viaSourceIp.getHostAddress(), candidate.port());
+            }
+            emitSystemEvent("Discovered candidate node " + candidate.nickname()
+                    + " (" + candidate.nodeId().toString().substring(0, 8)
+                    + ") via peer " + viaPeerNick + " — probing directly");
+            Packet joinReq = Packet.joinRequest(networkName, nodeId, nickname, actualListenPort, nextLamport());
+            sendRawPacket(WireCodec.encode(joinReq), candidateAddr, true);
+        }
+    }
+
+    private int exchangePeerListsWithNeighbors() {
+        if (!running.get() || peers.isEmpty()) {
+            return 0;
+        }
+        int sentCount = 0;
+        for (PeerInfo recipient : peers.values()) {
+            List<PeerEndpoint> knownPeers = buildPeerEndpointsForRecipient(recipient.nodeId(), recipient.address());
+            if (knownPeers.isEmpty()) {
+                continue;
+            }
+            Packet listPkt = Packet.peerList(
+                    networkName,
+                    nodeId,
+                    nickname,
+                    actualListenPort,
+                    nextLamport(),
+                    knownPeers
+            );
+            sendRawPacket(WireCodec.encode(listPkt), recipient.address(), true);
+            sentCount++;
+        }
+        return sentCount;
+    }
+
+    private List<PeerEndpoint> buildPeerEndpointsForRecipient(UUID excludedPeerId, InetSocketAddress recipientAddr) {
+        List<PeerEndpoint> endpoints = new ArrayList<>();
+        for (PeerInfo existing : peers.values()) {
+            if (!existing.nodeId().equals(excludedPeerId)) {
+                String reachableHost = resolveHostForRecipient(existing.address(), recipientAddr);
+                endpoints.add(new PeerEndpoint(
+                        existing.nodeId(),
+                        existing.nickname(),
+                        reachableHost,
+                        existing.address().getPort()
+                ));
+            }
+        }
+        return endpoints;
     }
 
     private void handlePeerLeave(UUID leavingId, String leavingNick) {
         PeerInfo removed = peers.remove(leavingId);
         clearPendingForPeer(leavingId);
+        if (networkDiscovery != null) {
+            networkDiscovery.removeNode(leavingId);
+            notifyNetworksDiscovered();
+        }
         if (removed != null) {
             notifyPeersUpdated();
             emitSystemEvent("Peer disconnected gracefully: " + leavingNick
@@ -664,7 +974,7 @@ public final class ChatNode implements Closeable {
                 } else {
                     pj.attempts++;
                     pj.lastSentMs = now;
-                    Packet joinReq = Packet.joinRequest(nodeId, nickname, actualListenPort, nextLamport());
+                    Packet joinReq = Packet.joinRequest(networkName, nodeId, nickname, actualListenPort, nextLamport());
                     sendRawPacket(WireCodec.encode(joinReq), pj.targetAddress, true);
                 }
             }
@@ -693,7 +1003,7 @@ public final class ChatNode implements Closeable {
         if (!running.get() || peers.isEmpty()) {
             return;
         }
-        byte[] hbBytes = WireCodec.encode(Packet.heartbeat(nodeId, nickname, actualListenPort, nextLamport()));
+        byte[] hbBytes = WireCodec.encode(Packet.heartbeat(networkName, nodeId, nickname, actualListenPort, nextLamport()));
         for (PeerInfo peer : peers.values()) {
             sendRawPacket(hbBytes, peer.address(), true);
         }
@@ -782,6 +1092,13 @@ public final class ChatNode implements Closeable {
         List<PeerInfo> snapshot = activePeers();
         for (NodeListener listener : listeners) {
             listener.onPeersUpdated(snapshot);
+        }
+    }
+
+    private void notifyNetworksDiscovered() {
+        List<DiscoveredNetwork> snapshot = discoveredNetworks();
+        for (NodeListener listener : listeners) {
+            listener.onNetworksDiscovered(snapshot);
         }
     }
 

@@ -39,6 +39,7 @@ public final class WireCodec {
         Map<String, String> fields = new LinkedHashMap<>();
         fields.put("type", packet.type().name());
         fields.put("packetId", packet.packetId().toString());
+        fields.put("net", packet.networkName());
         fields.put("senderId", packet.senderId().toString());
         fields.put("senderNick", packet.senderNickname());
         fields.put("senderPort", Integer.toString(packet.senderListenPort()));
@@ -47,7 +48,7 @@ public final class WireCodec {
 
         switch (packet.type()) {
             case ACK -> fields.put("ackTarget", packet.ackTargetPacketId().toString());
-            case WELCOME -> {
+            case WELCOME, PEER_LIST -> {
                 List<PeerEndpoint> peers = packet.peers();
                 fields.put("peerCount", Integer.toString(peers.size()));
                 for (int i = 0; i < peers.size(); i++) {
@@ -57,6 +58,10 @@ public final class WireCodec {
                     fields.put("peer." + i + ".host", p.host());
                     fields.put("peer." + i + ".port", Integer.toString(p.port()));
                 }
+            }
+            case NET_ANNOUNCE -> {
+                fields.put("net.nodes", Integer.toString(packet.networkNodeCount()));
+                fields.put("net.items", Integer.toString(packet.networkItemCount()));
             }
             case PEER_JOINED -> {
                 PeerEndpoint p = packet.announcedPeer();
@@ -80,7 +85,7 @@ public final class WireCodec {
                     fields.put("item.status", item.status().name());
                 }
             }
-            case JOIN_REQ, HEARTBEAT, LEAVE -> {
+            case JOIN_REQ, HEARTBEAT, LEAVE, NET_DISCOVER_REQ -> {
                 // Header fields suffice
             }
         }
@@ -156,6 +161,9 @@ public final class WireCodec {
 
         PacketType type = parseEnum(fields, "type", PacketType.class);
         UUID packetId = parseUuid(fields, "packetId");
+        String networkName = fields.containsKey("net")
+                ? requireNonBlank(fields, "net", MAX_TOPIC_LENGTH)
+                : Packet.DEFAULT_NETWORK;
         UUID senderId = parseUuid(fields, "senderId");
         String senderNick = requireNonBlank(fields, "senderNick", MAX_NICK_LENGTH);
         int senderPort = parsePort(fields, "senderPort");
@@ -166,10 +174,12 @@ public final class WireCodec {
         ChatItem chatItem = null;
         List<PeerEndpoint> peers = List.of();
         PeerEndpoint announcedPeer = null;
+        int netNodes = 0;
+        int netItems = 0;
 
         switch (type) {
             case ACK -> ackTarget = parseUuid(fields, "ackTarget");
-            case WELCOME -> {
+            case WELCOME, PEER_LIST -> {
                 int count = parseBoundedInt(fields, "peerCount", 0, 500);
                 List<PeerEndpoint> parsedPeers = new ArrayList<>(count);
                 for (int i = 0; i < count; i++) {
@@ -180,6 +190,10 @@ public final class WireCodec {
                     parsedPeers.add(new PeerEndpoint(pid, pnick, phost, pport));
                 }
                 peers = parsedPeers;
+            }
+            case NET_ANNOUNCE -> {
+                netNodes = parseBoundedInt(fields, "net.nodes", 1, 100_000);
+                netItems = parseBoundedInt(fields, "net.items", 0, 10_000_000);
             }
             case PEER_JOINED -> {
                 UUID pid = parseUuid(fields, "peer.id");
@@ -230,7 +244,7 @@ public final class WireCodec {
                     throw new MalformedPacketException("Invalid ChatItem semantics: " + e.getMessage(), e);
                 }
             }
-            case JOIN_REQ, HEARTBEAT, LEAVE -> {
+            case JOIN_REQ, HEARTBEAT, LEAVE, NET_DISCOVER_REQ -> {
                 // Validated header fields are sufficient
             }
         }
@@ -238,6 +252,7 @@ public final class WireCodec {
         return new Packet(
                 type,
                 packetId,
+                networkName,
                 senderId,
                 senderNick,
                 senderPort,
@@ -246,7 +261,9 @@ public final class WireCodec {
                 ackTarget,
                 chatItem,
                 peers,
-                announcedPeer
+                announcedPeer,
+                netNodes,
+                netItems
         );
     }
 
