@@ -42,6 +42,18 @@ public final class DataStore {
         return ordered.size();
     }
 
+    /**
+     * Removes all locally stored chat data items.
+     *
+     * @return number of items cleared from the local store.
+     */
+    public synchronized int clear() {
+        int removed = ordered.size();
+        byId.clear();
+        ordered.clear();
+        return removed;
+    }
+
     public synchronized List<ChatItem> getAllItems() {
         return List.copyOf(ordered);
     }

@@ -162,11 +162,39 @@ public final class SwingChatWindow extends JFrame implements NodeListener {
         topPanel.add(fontUpBtn);
         add(topPanel, BorderLayout.NORTH);
 
-        // Center Tabs: 1) Chat Feed, 2) Data Index & Search/Retrieval
+        // Center Tabs: 1) Chat Feed, 2) Data Index & Search/Retrieval, 3) Discovery
         JTabbedPane tabs = new JTabbedPane();
 
+        JPanel chatTabPanel = new JPanel(new BorderLayout(4, 4));
+        JPanel chatActionsBar = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 4));
+        JButton clearLocalBtn = new JButton("Clear Local Copy");
+        JButton rebuildBtn = new JButton("Rebuild from Network");
+        JButton clearAndRebuildBtn = new JButton("Clear & Rebuild");
+
+        clearLocalBtn.addActionListener(e -> {
+            node.clearLocalData();
+            itemDetailArea.setText("");
+        });
+        rebuildBtn.addActionListener(e -> {
+            if (node.isRunning()) {
+                node.rebuildFromNetwork();
+            }
+        });
+        clearAndRebuildBtn.addActionListener(e -> {
+            if (node.isRunning()) {
+                itemDetailArea.setText("");
+                node.clearAndRebuildFromNetwork();
+            }
+        });
+
+        chatActionsBar.add(clearLocalBtn);
+        chatActionsBar.add(rebuildBtn);
+        chatActionsBar.add(clearAndRebuildBtn);
+
         chatFeedArea.setEditable(false);
-        tabs.addTab("Synchronised Chat", new JScrollPane(chatFeedArea));
+        chatTabPanel.add(chatActionsBar, BorderLayout.NORTH);
+        chatTabPanel.add(new JScrollPane(chatFeedArea), BorderLayout.CENTER);
+        tabs.addTab("Synchronised Chat", chatTabPanel);
 
         JPanel indexPanel = new JPanel(new BorderLayout(4, 4));
         JPanel searchBar = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 4));

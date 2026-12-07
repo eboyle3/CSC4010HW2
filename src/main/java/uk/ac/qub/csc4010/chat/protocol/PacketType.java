@@ -8,6 +8,7 @@ public enum PacketType {
     WELCOME,
     PEER_JOINED,
     PEER_LIST,
+    SYNC_REQ,
     DATA_ITEM,
     ACK,
     HEARTBEAT,

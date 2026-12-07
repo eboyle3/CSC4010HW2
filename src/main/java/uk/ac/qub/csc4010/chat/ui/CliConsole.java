@@ -99,6 +99,8 @@ public final class CliConsole implements NodeListener {
                 }
                 case "/messages" -> printMessages(node.indexedItems(), "Synchronised Chat Messages");
                 case "/index" -> printIndexTable(node.indexedItems(), "Network Data Index");
+                case "/clear" -> node.clearLocalData();
+                case "/rebuild" -> node.clearAndRebuildFromNetwork();
                 case "/join" -> {
                     if (parts.length < 2) {
                         System.out.println("Usage: /join <host>:<port>");
@@ -343,6 +345,8 @@ public final class CliConsole implements NodeListener {
                   /index                                      Show network index table
                   /get <index|itemId>                         Retrieve full item by index or UUID
                   /search <query>                             Search indexed items
+                  /clear                                      Clear local copy of chat data
+                  /rebuild                                    Clear local copy and rebuild from network peers
                   /join <host>:<port>                         Join network via known peer IP:port
                   /networks                                   Scan & list chat networks without starter data
                   /join-net <networkName>                     Join a discovered chat network by name

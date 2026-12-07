@@ -367,6 +367,51 @@ public final class ChatNode implements Closeable {
     }
 
     /**
+     * Clears this node's local copy of all chat data items while remaining connected to the network.
+     *
+     * @return number of local items removed.
+     */
+    public int clearLocalData() {
+        int removed = dataStore.clear();
+        notifyStoreRefreshed();
+        broadcastNetworkBeacon();
+        emitSystemEvent("Cleared local chat data copy (" + removed + " item(s) removed)");
+        return removed;
+    }
+
+    /**
+     * Requests all connected peers on the active chat network to re-send their chat data items
+     * so this node can rebuild its local store.
+     *
+     * @return number of active peers queried.
+     */
+    public int rebuildFromNetwork() {
+        ensureRunning();
+        List<PeerInfo> targetPeers = new ArrayList<>(peers.values());
+        if (targetPeers.isEmpty()) {
+            emitSystemEvent("Cannot rebuild chat data from network: no active peers connected");
+            return 0;
+        }
+        for (PeerInfo peer : targetPeers) {
+            Packet req = Packet.syncRequest(networkName, nodeId, nickname, actualListenPort, nextLamport());
+            sendReliable(req, peer.nodeId(), peer.address());
+        }
+        emitSystemEvent("Requested chat data rebuild (SYNC_REQ) from " + targetPeers.size() + " peer(s)");
+        return targetPeers.size();
+    }
+
+    /**
+     * Wipes this node's local copy of chat data and immediately rebuilds it from active network peers.
+     *
+     * @return number of active peers queried for rebuild.
+     */
+    public int clearAndRebuildFromNetwork() {
+        ensureRunning();
+        clearLocalData();
+        return rebuildFromNetwork();
+    }
+
+    /**
      * Initiates joining the P2P network via a known peer host:port.
      */
     public void joinPeer(String host, int port) {
@@ -770,6 +815,7 @@ public final class ChatNode implements Closeable {
                 }
             }
             case PEER_LIST -> handlePeerList(packet.senderNickname(), sourceIp, packet.peers(), now);
+            case SYNC_REQ -> handleSyncRequest(packet.senderId(), packet.senderNickname(), senderEndpoint);
             case DATA_ITEM -> {
                 ChatItem item = packet.chatItem();
                 if (item != null) {
@@ -822,6 +868,17 @@ public final class ChatNode implements Closeable {
         }
         emitSystemEvent("Welcomed peer " + joinerNick + " (" + joinerId.toString().substring(0, 8)
                 + ") on network '" + networkName + "' and queued " + history.size() + " existing item(s) for sync");
+    }
+
+    private void handleSyncRequest(UUID requesterId, String requesterNick, InetSocketAddress requesterEndpoint) {
+        List<ChatItem> history = dataStore.getAllItems();
+        for (ChatItem item : history) {
+            Packet syncPkt = Packet.dataItem(networkName, nodeId, nickname, actualListenPort, nextLamport(), item);
+            sendReliable(syncPkt, requesterId, requesterEndpoint);
+        }
+        emitSystemEvent("Serving rebuild SYNC_REQ for " + requesterNick
+                + " (" + requesterId.toString().substring(0, 8)
+                + ") — sending " + history.size() + " item(s)");
     }
 
     private void handleWelcome(UUID welcomerId, InetSocketAddress welcomerAddr, List<PeerEndpoint> discoveredPeers) {
@@ -1072,6 +1129,13 @@ public final class ChatNode implements Closeable {
 
     private long onReceiveLamport(long remoteClock) {
         return lamportClock.updateAndGet(local -> Math.max(local, remoteClock) + 1L);
+    }
+
+    private void notifyStoreRefreshed() {
+        List<IndexedChatItem> snapshot = dataStore.getIndexedItems();
+        for (NodeListener listener : listeners) {
+            listener.onItemsUpdated(snapshot, null);
+        }
     }
 
     private void notifyItemsUpdated(ChatItem addedItem) {

@@ -85,7 +85,7 @@ public final class WireCodec {
                     fields.put("item.status", item.status().name());
                 }
             }
-            case JOIN_REQ, HEARTBEAT, LEAVE, NET_DISCOVER_REQ -> {
+            case JOIN_REQ, SYNC_REQ, HEARTBEAT, LEAVE, NET_DISCOVER_REQ -> {
                 // Header fields suffice
             }
         }
@@ -244,7 +244,7 @@ public final class WireCodec {
                     throw new MalformedPacketException("Invalid ChatItem semantics: " + e.getMessage(), e);
                 }
             }
-            case JOIN_REQ, HEARTBEAT, LEAVE, NET_DISCOVER_REQ -> {
+            case JOIN_REQ, SYNC_REQ, HEARTBEAT, LEAVE, NET_DISCOVER_REQ -> {
                 // Validated header fields are sufficient
             }
         }

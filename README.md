@@ -65,6 +65,8 @@ java -jar target/p2p-chat-1.0.0.jar --port 5000 --nick LabPC-3 --peer 10.0.0.12:
 - `/index` — Display consistent network index table
 - `/get <index|itemId>` — Retrieve full item details by `#index` or UUID/prefix
 - `/search <query>` — Search indexed items by text, topic, priority, status, sender, or UUID
+- `/clear` — Clear local copy of chat data items
+- `/rebuild` — Clear local copy and rebuild chat data from active network peers
 - `/join <host>:<port>` — Join network via a known peer
 - `/networks` — Broadcast zero-config discovery scan and list available chat networks
 - `/join-net <networkName>` — Join a discovered chat network without needing an IP or port

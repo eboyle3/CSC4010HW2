@@ -124,6 +124,53 @@ class P2pNetworkIntegrationTest {
         assertTrue(n2.isRunning(), "Peer node must remain healthy after remote node leaves");
     }
 
+    @Test
+    void nodeCanClearLocalCopyAndRebuildChatDataFromNetworkPeers() throws Exception {
+        ChatNode n1 = createFastNode("Alice", new FailureSimulator());
+        ChatNode n2 = createFastNode("Bob", new FailureSimulator());
+        ChatNode n3 = createFastNode("Charlie", new FailureSimulator());
+
+        n2.joinPeer("127.0.0.1", n1.listenPort());
+        n3.joinPeer("127.0.0.1", n1.listenPort());
+        awaitCondition(() ->
+                n1.activePeers().size() == 2
+                        && n2.activePeers().size() == 2
+                        && n3.activePeers().size() == 2,
+                3_000
+        );
+
+        n1.sendTextMessage("First distributed message");
+        n2.sendTaggedMessage("storage", Priority.URGENT, "Item authored by Bob before Bob clears store");
+        n3.sendStatusUpdate(UserStatus.ONLINE, "Ready to serve rebuilds");
+
+        awaitCondition(() ->
+                n1.dataStore().size() == 3
+                        && n2.dataStore().size() == 3
+                        && n3.dataStore().size() == 3,
+                3_000
+        );
+
+        List<IndexedChatItem> expectedSnapshot = n1.indexedItems();
+
+        // Step 1: Clear n2's local copy and verify it is empty while peers retain all data
+        int removed = n2.clearLocalData();
+        assertEquals(3, removed);
+        assertEquals(0, n2.dataStore().size());
+        assertEquals(3, n1.dataStore().size());
+
+        // Step 2: Rebuild n2's store from network peers even under 20% UDP packet loss
+        n2.failureSimulator().setDropRate(0.20);
+        assertEquals(2, n2.rebuildFromNetwork());
+        awaitCondition(() -> n2.dataStore().size() == 3, 3_000);
+        assertEquals(expectedSnapshot, n2.indexedItems(), "Rebuilt store must match exact network order and indexes");
+
+        // Also verify atomic 1-step clearAndRebuildFromNetwork() on n3
+        n2.failureSimulator().setDropRate(0.0);
+        assertEquals(2, n3.clearAndRebuildFromNetwork());
+        awaitCondition(() -> n3.dataStore().size() == 3, 3_000);
+        assertEquals(expectedSnapshot, n3.indexedItems());
+    }
+
     private static void awaitCondition(BooleanSupplier condition, long timeoutMs) throws InterruptedException {
         long deadline = System.currentTimeMillis() + timeoutMs;
         while (System.currentTimeMillis() < deadline) {

@@ -146,6 +146,31 @@ public record Packet(
         );
     }
 
+    public static Packet syncRequest(
+            String networkName,
+            UUID senderId,
+            String nickname,
+            int listenPort,
+            long lamport
+    ) {
+        return new Packet(
+                PacketType.SYNC_REQ,
+                UUID.randomUUID(),
+                networkName,
+                senderId,
+                nickname,
+                listenPort,
+                lamport,
+                true,
+                null,
+                null,
+                List.of(),
+                null,
+                0,
+                0
+        );
+    }
+
     public static Packet dataItem(
             UUID senderId,
             String nickname,
